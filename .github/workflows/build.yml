@@ -1,0 +1,376 @@
+              private void pick(boolean source) {
+                  MessagesController mc = MessagesController.getInstance(account);
+                  ArrayList<Long> ids = new ArrayList<>();
+                  ArrayList<String> names = new ArrayList<>();
+                  for (TLRPC.Dialog d : mc.getAllDialogs()) {
+                      String name = null;
+                      if (d.id > 0) {
+                          TLRPC.User u = mc.getUser(d.id);
+                          if (u != null) name = UserObject.getUserName(u);
+                      } else {
+                          TLRPC.Chat c = mc.getChat(-d.id);
+                          if (c != null) name = c.title;
+                      }
+                      if (name == null) continue;
+                      ids.add(d.id);
+                      names.add(name + "\nID: " + d.id);
+                  }
+                  if (ids.isEmpty()) { status.setText("افتح Levi Telegram أولاً حتى تتحمل المحادثات، وارجع هنا"); return; }
+                  new AlertDialog.Builder(this).setItems(names.toArray(new String[0]), (dialog, i) -> {
+                      run++;
+                      if (source) { from = ids.get(i); fromView.setText("المصدر: " + names.get(i)); }
+                      else { to = ids.get(i); toView.setText("الوجهة: " + names.get(i)); }
+                  }).show();
+              }
+
+              private void fail(int id, TLRPC.TL_error error) {
+                  if (id != run) return;
+                  if (error.text.startsWith("FLOOD_WAIT_")) {
+                      long s = Long.parseLong(error.text.substring(11));
+                      status.setText("تلكرام طلب انتظار " + s + " ثانية");
+                      ui.postDelayed(() -> next(id), (s + 2) * 1000);
+                  } else {
+                      status.setText("خطأ: " + error.text);
+                  }
+              }
+
+              private void next(int id) {
+                  if (id != run || isDestroyed()) return;
+                  if (left <= 0) { status.setText("خلصت. انحول " + sent); return; }
+                  MessagesController mc = MessagesController.getInstance(account);
+                  String key = from + "_" + to;
+                  int last = saved.getInt(key, 0);
+                  TLRPC.TL_messages_getHistory get = new TLRPC.TL_messages_getHistory();
+                  get.peer = mc.getInputPeer(from);
+                  get.offset_id = last + 1;
+                  get.add_offset = -100;
+                  get.limit = 100;
+                  ConnectionsManager.getInstance(account).sendRequest(get, (response, error) -> ui.post(() -> {
+                      if (id != run) return;
+                      if (error != null) { fail(id, error); return; }
+                      ArrayList<TLRPC.Message> list = new ArrayList<>(((TLRPC.messages_Messages) response).messages);
+                      Collections.sort(list, (x, y) -> Integer.compare(x.id, y.id));
+                      ArrayList<Integer> ids = new ArrayList<>();
+                      int end = last;
+                      for (TLRPC.Message m : list) {
+                          if (m.id <= last) continue;
+                          if (ids.size() >= Math.min(100, left)) break;
+                          end = m.id;
+                          if (m instanceof TLRPC.TL_message) ids.add(m.id);
+                      }
+                      if (end == last) { status.setText("ماكو رسائل جديدة. انحول " + sent); return; }
+                      int newLast = end;
+                      if (ids.isEmpty()) { saved.edit().putInt(key, newLast).apply(); ui.postDelayed(() -> next(id), 1000); return; }
+                      TLRPC.TL_messages_forwardMessages f = new TLRPC.TL_messages_forwardMessages();
+                      f.from_peer = mc.getInputPeer(from);
+                      f.to_peer = mc.getInputPeer(to);
+                      f.id = ids;
+                      f.drop_author = hide;
+                      for (int i = 0; i < ids.size(); i++) f.random_id.add(Utilities.random.nextLong());
+                      ConnectionsManager.getInstance(account).sendRequest(f, (r, e) -> {
+                          if (e == null) {
+                              saved.edit().putInt(key, newLast).apply();
+                              mc.processUpdates((TLRPC.Updates) r, false);
+                          }
+                          ui.post(() -> {
+                              if (e != null) { fail(id, e); return; }
+                              sent += ids.size();
+                              left -= ids.size();
+                              if (id != run) return;
+                              status.setText("انحول " + sent + (total == Integer.MAX_VALUE ? "" : " من " + total));
+                              ui.postDelayed(() -> next(id), delay);
+                          });
+                      });
+                  }));
+              }
+          }
+          '''
+
+          def edit(path, pattern, new, required=True):
+              text = path.read_text(encoding="utf-8")
+              text, n = re.subn(pattern, new, text)
+              if required and n == 0:
+                  raise SystemExit(f"Not found: {pattern} in {path}")
+              path.write_text(text, encoding="utf-8")
+
+          api_id = os.environ.get("API_ID", "").strip()
+          api_hash = os.environ.get("API_HASH", "").strip()
+          if not api_id.isdigit() or not api_hash:
+              raise SystemExit("Add the API_ID and API_HASH secrets first")
+
+          vars_file = root / "TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java"
+          edit(vars_file, r"APP_ID = \d+;", f"APP_ID = {api_id};")
+          edit(vars_file, r'APP_HASH = "[^"]*";', f'APP_HASH = "{api_hash}";')
+
+          edit(root / "gradle.properties", r"APP_PACKAGE=.*", f"APP_PACKAGE={PACKAGE}")
+          for f in root.glob("**/google-services.json"):
+              edit(f, r"org\.telegram\.messenger", PACKAGE, required=False)
+
+          for f in root.glob("TMessagesProj*/src/main/res/values*/strings.xml"):
+              edit(f, r'(<string name="AppName(?:Beta)?">)[^<]*(</string>)',
+                   rf"\g<1>{NAME}\g<2>", required=False)
+
+          res = root / "TMessagesProj/src/main/res/drawable-nodpi"
+          res.mkdir(parents=True, exist_ok=True)
+          (res / "levi_icon.jpg").write_bytes(base64.b64decode(pathlib.Path("icon.b64").read_text()))
+          for f in root.glob("TMessagesProj*/**/AndroidManifest*.xml"):
+              edit(f, r'android:(icon|roundIcon)="@[^"]+"',
+                   r'android:\1="@drawable/levi_icon"', required=False)
+
+          (root / "TMessagesProj/src/main/java/org/telegram/ui/LeviForward.java").write_text(JAVA, encoding="utf-8")
+          edit(root / "TMessagesProj/src/main/AndroidManifest.xml", r"</application>",
+               """    <activity android:name="org.telegram.ui.LeviForward" android:exported="true"
+                      android:label="Levi Forward" android:icon="@drawable/levi_icon"
+                      android:taskAffinity="com.levi.forward" android:theme="@android:style/Theme.Material">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>""")
+
+          # Show the ID when a profile is opened
+          edit(root / "TMessagesProj/src/main/java/org/telegram/ui/ProfileActivity.java",
+               r"(public void onResume\(\)\s*\{\s*super\.onResume\(\);)",
+               r'''\1
+                  if (getParentActivity() != null) {
+                      android.widget.Toast.makeText(getParentActivity(),
+                          "ID: " + (userId != 0 ? userId : -chatId), android.widget.Toast.LENGTH_LONG).show();
+                  }''', required=False)
+
+          # Levi theme: navy and gold
+          def color(rgb):
+              return str((0xFF000000 | rgb) - 0x100000000)
+
+          COLORS = {
+              "actionBarDefault": 0x0F1F3A, "actionBarDefaultIcon": 0xE8C36A,
+              "actionBarDefaultTitle": 0xE8C36A, "actionBarDefaultSubtitle": 0xB8C4D9,
+              "actionBarDefaultSelector": 0x1D3358, "chats_actionBackground": 0xC9A24A,
+              "chats_actionPressedBackground": 0xA8842F, "chats_unreadCounter": 0xC9A24A,
+              "actionBarTabActiveText": 0xE8C36A, "actionBarTabLine": 0xE8C36A,
+              "actionBarTabUnactiveText": 0x8FA0BF,
+          }
+          for f in root.glob("TMessagesProj/src/main/assets/*.attheme"):
+              data = f.read_bytes()
+              kept = [l for l in data.split(b"\n") if l.split(b"=")[0].decode("latin-1") not in COLORS]
+              top = [f"{k}={color(v)}".encode() for k, v in COLORS.items()]
+              f.write_bytes(b"\n".join(top + kept))
+          defaults = root / "TMessagesProj/src/main/java/org/telegram/ui/ActionBar/ThemeColors.java"
+          if defaults.exists():
+              for k, v in COLORS.items():
+                  edit(defaults, rf"(defaultColors\[key_{k}\] = )0x[0-9a-fA-F]+;",
+                       rf"\g<1>0xff{v:06x};", required=False)
+
+          print("Patched OK")
+          PYEOF
+
+      - name: Download Telegram source
+        run: git clone --depth 1 --recursive --shallow-submodules https://github.com/DrKLO/Telegram.git tg
+
+      - name: Install SDK and NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "ndk;27.2.12479018" > /dev/null || true
+
+      - name: Apply Levi changes
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+        run: python3 patch.py
+
+      - name: Build APK
+        working-directory: tg
+        run: ./gradlew :TMessagesProj_App:assembleAfatDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LeviTelegram-APK
+          path: tg/TMessagesProj_App/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+              private void pick(boolean source) {
+                  MessagesController mc = MessagesController.getInstance(account);
+                  ArrayList<Long> ids = new ArrayList<>();
+                  ArrayList<String> names = new ArrayList<>();
+                  for (TLRPC.Dialog d : mc.getAllDialogs()) {
+                      String name = null;
+                      if (d.id > 0) {
+                          TLRPC.User u = mc.getUser(d.id);
+                          if (u != null) name = UserObject.getUserName(u);
+                      } else {
+                          TLRPC.Chat c = mc.getChat(-d.id);
+                          if (c != null) name = c.title;
+                      }
+                      if (name == null) continue;
+                      ids.add(d.id);
+                      names.add(name + "\nID: " + d.id);
+                  }
+                  if (ids.isEmpty()) { status.setText("افتح Levi Telegram أولاً حتى تتحمل المحادثات، وارجع هنا"); return; }
+                  new AlertDialog.Builder(this).setItems(names.toArray(new String[0]), (dialog, i) -> {
+                      run++;
+                      if (source) { from = ids.get(i); fromView.setText("المصدر: " + names.get(i)); }
+                      else { to = ids.get(i); toView.setText("الوجهة: " + names.get(i)); }
+                  }).show();
+              }
+
+              private void fail(int id, TLRPC.TL_error error) {
+                  if (id != run) return;
+                  if (error.text.startsWith("FLOOD_WAIT_")) {
+                      long s = Long.parseLong(error.text.substring(11));
+                      status.setText("تلكرام طلب انتظار " + s + " ثانية");
+                      ui.postDelayed(() -> next(id), (s + 2) * 1000);
+                  } else {
+                      status.setText("خطأ: " + error.text);
+                  }
+              }
+
+              private void next(int id) {
+                  if (id != run || isDestroyed()) return;
+                  if (left <= 0) { status.setText("خلصت. انحول " + sent); return; }
+                  MessagesController mc = MessagesController.getInstance(account);
+                  String key = from + "_" + to;
+                  int last = saved.getInt(key, 0);
+                  TLRPC.TL_messages_getHistory get = new TLRPC.TL_messages_getHistory();
+                  get.peer = mc.getInputPeer(from);
+                  get.offset_id = last + 1;
+                  get.add_offset = -100;
+                  get.limit = 100;
+                  ConnectionsManager.getInstance(account).sendRequest(get, (response, error) -> ui.post(() -> {
+                      if (id != run) return;
+                      if (error != null) { fail(id, error); return; }
+                      ArrayList<TLRPC.Message> list = new ArrayList<>(((TLRPC.messages_Messages) response).messages);
+                      Collections.sort(list, (x, y) -> Integer.compare(x.id, y.id));
+                      ArrayList<Integer> ids = new ArrayList<>();
+                      int end = last;
+                      for (TLRPC.Message m : list) {
+                          if (m.id <= last) continue;
+                          if (ids.size() >= Math.min(100, left)) break;
+                          end = m.id;
+                          if (m instanceof TLRPC.TL_message) ids.add(m.id);
+                      }
+                      if (end == last) { status.setText("ماكو رسائل جديدة. انحول " + sent); return; }
+                      int newLast = end;
+                      if (ids.isEmpty()) { saved.edit().putInt(key, newLast).apply(); ui.postDelayed(() -> next(id), 1000); return; }
+                      TLRPC.TL_messages_forwardMessages f = new TLRPC.TL_messages_forwardMessages();
+                      f.from_peer = mc.getInputPeer(from);
+                      f.to_peer = mc.getInputPeer(to);
+                      f.id = ids;
+                      f.drop_author = hide;
+                      for (int i = 0; i < ids.size(); i++) f.random_id.add(Utilities.random.nextLong());
+                      ConnectionsManager.getInstance(account).sendRequest(f, (r, e) -> {
+                          if (e == null) {
+                              saved.edit().putInt(key, newLast).apply();
+                              mc.processUpdates((TLRPC.Updates) r, false);
+                          }
+                          ui.post(() -> {
+                              if (e != null) { fail(id, e); return; }
+                              sent += ids.size();
+                              left -= ids.size();
+                              if (id != run) return;
+                              status.setText("انحول " + sent + (total == Integer.MAX_VALUE ? "" : " من " + total));
+                              ui.postDelayed(() -> next(id), delay);
+                          });
+                      });
+                  }));
+              }
+          }
+          '''
+
+          def edit(path, pattern, new, required=True):
+              text = path.read_text(encoding="utf-8")
+              text, n = re.subn(pattern, new, text)
+              if required and n == 0:
+                  raise SystemExit(f"Not found: {pattern} in {path}")
+              path.write_text(text, encoding="utf-8")
+
+          api_id = os.environ.get("API_ID", "").strip()
+          api_hash = os.environ.get("API_HASH", "").strip()
+          if not api_id.isdigit() or not api_hash:
+              raise SystemExit("Add the API_ID and API_HASH secrets first")
+
+          vars_file = root / "TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java"
+          edit(vars_file, r"APP_ID = \d+;", f"APP_ID = {api_id};")
+          edit(vars_file, r'APP_HASH = "[^"]*";', f'APP_HASH = "{api_hash}";')
+
+          edit(root / "gradle.properties", r"APP_PACKAGE=.*", f"APP_PACKAGE={PACKAGE}")
+          for f in root.glob("**/google-services.json"):
+              edit(f, r"org\.telegram\.messenger", PACKAGE, required=False)
+
+          for f in root.glob("TMessagesProj*/src/main/res/values*/strings.xml"):
+              edit(f, r'(<string name="AppName(?:Beta)?">)[^<]*(</string>)',
+                   rf"\g<1>{NAME}\g<2>", required=False)
+
+          res = root / "TMessagesProj/src/main/res/drawable-nodpi"
+          res.mkdir(parents=True, exist_ok=True)
+          (res / "levi_icon.jpg").write_bytes(base64.b64decode(pathlib.Path("icon.b64").read_text()))
+          for f in root.glob("TMessagesProj*/**/AndroidManifest*.xml"):
+              edit(f, r'android:(icon|roundIcon)="@[^"]+"',
+                   r'android:\1="@drawable/levi_icon"', required=False)
+
+          (root / "TMessagesProj/src/main/java/org/telegram/ui/LeviForward.java").write_text(JAVA, encoding="utf-8")
+          edit(root / "TMessagesProj/src/main/AndroidManifest.xml", r"</application>",
+               """    <activity android:name="org.telegram.ui.LeviForward" android:exported="true"
+                      android:label="Levi Forward" android:icon="@drawable/levi_icon"
+                      android:taskAffinity="com.levi.forward" android:theme="@android:style/Theme.Material">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>""")
+
+          # Show the ID when a profile is opened
+          edit(root / "TMessagesProj/src/main/java/org/telegram/ui/ProfileActivity.java",
+               r"(public void onResume\(\)\s*\{\s*super\.onResume\(\);)",
+               r'''\1
+                  if (getParentActivity() != null) {
+                      android.widget.Toast.makeText(getParentActivity(),
+                          "ID: " + (userId != 0 ? userId : -chatId), android.widget.Toast.LENGTH_LONG).show();
+                  }''', required=False)
+
+          # Levi theme: navy and gold
+          def color(rgb):
+              return str((0xFF000000 | rgb) - 0x100000000)
+
+          COLORS = {
+              "actionBarDefault": 0x0F1F3A, "actionBarDefaultIcon": 0xE8C36A,
+              "actionBarDefaultTitle": 0xE8C36A, "actionBarDefaultSubtitle": 0xB8C4D9,
+              "actionBarDefaultSelector": 0x1D3358, "chats_actionBackground": 0xC9A24A,
+              "chats_actionPressedBackground": 0xA8842F, "chats_unreadCounter": 0xC9A24A,
+              "actionBarTabActiveText": 0xE8C36A, "actionBarTabLine": 0xE8C36A,
+              "actionBarTabUnactiveText": 0x8FA0BF,
+          }
+          for f in root.glob("TMessagesProj/src/main/assets/*.attheme"):
+              data = f.read_bytes()
+              kept = [l for l in data.split(b"\n") if l.split(b"=")[0].decode("latin-1") not in COLORS]
+              top = [f"{k}={color(v)}".encode() for k, v in COLORS.items()]
+              f.write_bytes(b"\n".join(top + kept))
+          defaults = root / "TMessagesProj/src/main/java/org/telegram/ui/ActionBar/ThemeColors.java"
+          if defaults.exists():
+              for k, v in COLORS.items():
+                  edit(defaults, rf"(defaultColors\[key_{k}\] = )0x[0-9a-fA-F]+;",
+                       rf"\g<1>0xff{v:06x};", required=False)
+
+          print("Patched OK")
+          PYEOF
+
+      - name: Download Telegram source
+        run: git clone --depth 1 --recursive --shallow-submodules https://github.com/DrKLO/Telegram.git tg
+
+      - name: Install SDK and NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "ndk;27.2.12479018" > /dev/null || true
+
+      - name: Apply Levi changes
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+        run: python3 patch.py
+
+      - name: Build APK
+        working-directory: tg
+        run: ./gradlew :TMessagesProj_App:assembleAfatDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LeviTelegram-APK
+          path: tg/TMessagesProj_App/build/outputs/apk/**/*.apk
+          if-no-files-found: error
